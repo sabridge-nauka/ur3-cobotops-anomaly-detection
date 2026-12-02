@@ -57,6 +57,42 @@ def check_classes(y, split, event):
         raise ValueError(f"{split} data for {event} must contain both known classes.")
 
 
+def get_event_blocks(y_true):
+    """Return a list of index arrays; each array = one contiguous positive run (one event)."""
+    blocks = []
+    i, n = 0, len(y_true)
+    while i < n:
+        if y_true[i] == 1:
+            j = i
+            while j < n and y_true[j] == 1:
+                j += 1
+            blocks.append(np.arange(i, j))
+            i = j
+        else:
+            i += 1
+    return blocks
+
+
+def block_bootstrap_ap(y_true, scores, blocks, n_boot=2000, seed=RANDOM_STATE):
+    """95% CI for AP via block bootstrap over events (normal points kept fixed)."""
+    if len(blocks) == 0:
+        return float("nan"), float("nan")
+    rng = np.random.default_rng(seed)
+    normal_idx = np.flatnonzero(y_true == 0)
+    aps = []
+    for _ in range(n_boot):
+        sampled = rng.integers(0, len(blocks), size=len(blocks))
+        pos_idx = np.concatenate([blocks[b] for b in sampled])
+        idx = np.concatenate([normal_idx, pos_idx])
+        if y_true[idx].sum() == 0:
+            continue
+        aps.append(average_precision_score(y_true[idx], scores[idx]))
+    if not aps:
+        return float("nan"), float("nan")
+    lo, hi = np.percentile(aps, [2.5, 97.5])
+    return float(lo), float(hi)
+
+
 def make_configs():
     """Return the nine predefined configurations with fresh estimators."""
     return [
@@ -253,6 +289,11 @@ for model_name in ["IsolationForest", "OneClassSVM", "LOF"]:
 
         y_pred = (scores > threshold).astype("int8")
         tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+
+        # define event blocks and estimate 95% CI for AP via block bootstrap
+        blocks = get_event_blocks(y_true)
+        ci_low, ci_high = block_bootstrap_ap(y_true, scores, blocks)
+
         result_rows.append({
             "Model": model_name,
             "Configuration": config,
@@ -269,12 +310,25 @@ for model_name in ["IsolationForest", "OneClassSVM", "LOF"]:
             "FN": int(fn),
             "TN": int(tn),
             "Threshold": threshold,
+            # fields
+            "N_events": len(blocks),
+            "AP_CI_low": ci_low,
+            "AP_CI_high": ci_high,
         })
 
 results = pd.DataFrame(result_rows)
 results.to_csv("results/final_test_metrics.csv", index=False)
 print("\nFinal test results:")
 print(results.round(4).to_string(index=False))
+
+# compact summary of N_positive and N_events per event type
+event_summary = results.groupby("Event").agg(
+    N_positive=("N_positive", "first"),
+    N_events=("N_events", "first"),
+).reset_index()
+event_summary.to_csv("results/test_event_summary.csv", index=False)
+print("\nTest event summary:")
+print(event_summary.to_string(index=False))
 
 
 # 6. Figure 1: PR curves, arranged vertically
@@ -309,7 +363,7 @@ fig.savefig("figures/pr_curves_best.png", dpi=300, bbox_inches="tight")
 plt.close(fig)
 
 
-# 7. Figure 2: AP and F1 bar charts 
+# 7. Figure 2: AP and F1 bar charts
 fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
 model_order = ["IsolationForest", "OneClassSVM", "LOF"]
 event_order = ["Protective Stop", "Grip Loss"]
@@ -332,5 +386,6 @@ plt.close(fig)
 print("\nSaved:")
 print("results/validation_metrics.csv")
 print("results/final_test_metrics.csv")
+print("results/test_event_summary.csv")
 print("figures/pr_curves_best.png")
 print("figures/metrics_bar_best.png")
